@@ -67,6 +67,55 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Date utilities
+def _parse_iso_date_str(value: Optional[str]) -> Optional[datetime]:
+    if value is None:
+        return None
+    try:
+        # Accept YYYY-MM-DD or full ISO; only date is needed
+        s = str(value).strip()
+        if not s:
+            return None
+        d = pd.to_datetime(s, errors="coerce", dayfirst=True)
+        if pd.isna(d):
+            return None
+        return pd.Timestamp(d).to_pydatetime()
+    except Exception:
+        return None
+
+def _is_plausible_date_str(value: Optional[str]) -> bool:
+    dt = _parse_iso_date_str(value)
+    if not dt:
+        return False
+    # Allow range roughly 2015..2035
+    return datetime(2015, 1, 1) <= dt <= datetime(2035, 12, 31)
+
+# Helper to determine if a document is publishable (good enough to show on dashboard)
+# ToDO:  API flag data-quality views instead of hard-filtering.
+def _is_publishable(doc: Dict[str, Any]) -> bool:
+    """
+    Criteria:
+    - At least one of order_number or style present (non-empty), OR
+    - quantity is a positive integer, OR
+    - at least two plausible milestone dates present, OR
+    - a plausible 'shipping'/'shipment'/'ex_factory' date present
+    """
+    order_number = (doc.get("order_number") or "").strip() if isinstance(doc.get("order_number"), str) else doc.get("order_number")
+    style = (doc.get("style") or "").strip() if isinstance(doc.get("style"), str) else doc.get("style")
+    quantity = doc.get("quantity")
+    dates = doc.get("dates") or {}
+    has_identifier = bool(order_number) or bool(style)
+    has_quantity = isinstance(quantity, int) and quantity > 0
+    plausible_dates = 0
+    if isinstance(dates, dict):
+        for v in dates.values():
+            if _is_plausible_date_str(v):
+                plausible_dates += 1
+    has_two_plausible = plausible_dates >= 2
+    ship_candidates = [dates.get("shipping"), dates.get("shipment"), dates.get("ex_factory")]
+    has_ship_like = any(_is_plausible_date_str(v) for v in ship_candidates)
+    return bool(has_identifier or has_quantity or has_two_plausible or has_ship_like)
+
 # Configure CORS
 origins = os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
 app.add_middleware(
@@ -162,7 +211,7 @@ async def upload_file(file: UploadFile = File(...)):
         content_bytes = await file.read()
         if not content_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        # Read excel into DataFrame
+        # Read excel into DataFrame (try to auto-correct header row if needed)
         df = pd.read_excel(BytesIO(content_bytes))
         if df.empty:
             raise HTTPException(status_code=400, detail="No rows found in the uploaded sheet.")
@@ -171,6 +220,16 @@ async def upload_file(file: UploadFile = File(...)):
         if df.empty:
             raise HTTPException(status_code=400, detail="No usable data after cleaning the sheet.")
         headers: List[str] = [str(c) if c is not None else "" for c in list(df.columns)]
+        # Heuristic: if many 'Unnamed' headers, attempt to shift header row down by 1
+        if headers and sum(1 for h in headers if str(h).startswith("Unnamed")) > max(2, len(headers) // 2):
+            try:
+                df_alt = pd.read_excel(BytesIO(content_bytes), header=1)
+                df_alt = df_alt.dropna(axis=0, how="all").dropna(axis=1, how="all")
+                if not df_alt.empty:
+                    df = df_alt
+                    headers = [str(c) if c is not None else "" for c in list(df.columns)]
+            except Exception:
+                pass
 
         # Canonical fields we care about
         core_fields: List[str] = [
@@ -239,6 +298,11 @@ async def upload_file(file: UploadFile = File(...)):
             synonyms=synonyms,
             guidelines=guidelines,
         )
+        # Post-process ambiguous mappings:
+        # If schedule-like columns exist and 'Fabric' mapped to material 'fabric', remap to 'fabric_in'
+        schedule_like_present = any(v in {"cutting", "sewing", "printing"} for v in mapping.values() if v)
+        if schedule_like_present and "Fabric" in mapping and mapping.get("Fabric") == "fabric":
+            mapping["Fabric"] = "fabric_in"
 
         # Normalize status values to enum where possible
         def normalize_status(value: Any) -> Optional[str]:
@@ -295,17 +359,25 @@ async def upload_file(file: UploadFile = File(...)):
                     parsed_date: Optional[str] = None
                     if value is not None and str(value).strip():
                         try:
-                            ts = pd.to_datetime(value, errors="coerce")
+                            ts = pd.to_datetime(value, errors="coerce", dayfirst=True)
                             if pd.isna(ts):
                                 parsed_date = None
                             else:
-                                parsed_date = ts.date().isoformat()
+                                candidate = ts.date().isoformat()
+                                # Only keep plausible dates
+                                parsed_date = candidate if _is_plausible_date_str(candidate) else None
                         except Exception:
                             parsed_date = None
                     doc.setdefault("dates", {})[target] = parsed_date
                 else:
                     # Anything unmapped falls under metadata
                     doc["metadata"][target] = value
+
+            # Skip non-item rows: require at least one identifier or any milestone date present
+            if not any(doc.get(k) for k in ["order_number", "style"]) and not any(
+                v for v in doc.get("dates", {}).values()
+            ):
+                continue
 
             # Coerce to ProductionItem for validation where possible
             try:
@@ -369,6 +441,9 @@ async def get_production_items(
 ):
     """
     Get production line items with optional filtering
+    Note: For the dashboard, non-publishable items are filtered out by default.
+    DEV-ONLY behavior for the assignment — in a real deployment, prefer a query
+    parameter or role-based access to include/exclude such items.
     """
     if db is None:
         raise HTTPException(status_code=500, detail="Database not initialized.")
@@ -397,7 +472,11 @@ async def get_production_items(
             del doc["_id"]
         # Coerce to pydantic model (handles dates normalization)
         try:
-            items.append(ProductionItem(**doc))
+            item = ProductionItem(**doc)
+            # Filter out non-publishable before returning to dashboard
+            if not _is_publishable(item.model_dump(mode="python")):
+                continue
+            items.append(item)
         except Exception:
             # Skip documents that fail validation rather than breaking the whole response
             logger.warning("Skipping document due to validation failure", extra={"id": doc.get("id")})
@@ -409,6 +488,76 @@ async def get_production_items(
         skip=skip,
         limit=limit,
     )
+
+@app.delete("/api/production-items/cleanup")
+async def cleanup_production_items():
+    """
+    DEV-ONLY: Delete non-publishable items from the database to keep demo data clean.
+    Returns the number of deleted documents.
+    IMPORTANT: Protect or remove this endpoint in production.
+    """
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database not initialized.")
+    collection = db.get_collection("production_items")
+    # Iterate and find non-publishable IDs
+    cursor = collection.find({})
+    docs = await cursor.to_list(length=10000)
+    to_delete_ids: List[Any] = []
+    for d in docs:
+        # Do not mutate original doc when checking
+        check_doc = dict(d)
+        if "_id" in check_doc:
+            check_doc["id"] = str(check_doc["_id"])
+            del check_doc["_id"]
+        try:
+            item = ProductionItem(**check_doc)
+            payload = item.model_dump(mode="python")
+            # Sanitize implausible dates before deciding
+            if isinstance(payload.get("dates"), dict):
+                for k, v in list(payload["dates"].items()):
+                    if not _is_plausible_date_str(v):
+                        payload["dates"][k] = None
+            publishable = _is_publishable(payload)
+        except Exception:
+            # If it doesn't validate, treat as non-publishable
+            publishable = False
+        if not publishable:
+            to_delete_ids.append(d.get("_id"))
+    deleted_count = 0
+    if to_delete_ids:
+        result = await collection.delete_many({"_id": {"$in": to_delete_ids}})
+        deleted_count = getattr(result, "deleted_count", 0)
+    return {"deleted": deleted_count}
+
+@app.post("/api/production-items/sanitize")
+async def sanitize_production_items():
+    """
+    DEV-ONLY: Sanitize documents by nulling implausible milestone dates outside 2015..2035.
+    Returns number of documents updated and fields nulled.
+    IMPORTANT: Protect or remove this endpoint in production.
+    """
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database not initialized.")
+    collection = db.get_collection("production_items")
+    cursor = collection.find({})
+    docs = await cursor.to_list(length=10000)
+    updated_docs = 0
+    nulled_fields = 0
+    for d in docs:
+        dates = d.get("dates")
+        if not isinstance(dates, dict):
+            continue
+        to_unset: Dict[str, Any] = {}
+        for k, v in dates.items():
+            if v is not None and not _is_plausible_date_str(v):
+                to_unset[f"dates.{k}"] = ""
+        if to_unset:
+            # Use $set to null those fields
+            set_payload = {path: None for path in to_unset.keys()}
+            await collection.update_one({"_id": d["_id"]}, {"$set": set_payload})
+            updated_docs += 1
+            nulled_fields += len(set_payload)
+    return {"updated_documents": updated_docs, "nulled_fields": nulled_fields}
 
 @app.get("/api/production-items/{item_id}", response_model=ProductionItem)
 async def get_production_item(item_id: str):
