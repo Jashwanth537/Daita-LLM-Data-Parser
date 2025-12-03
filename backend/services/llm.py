@@ -8,6 +8,9 @@ from openai_client import OpenAIService
 
 logger = logging.getLogger(__name__)
 
+class LLMMappingError(Exception):
+    """Raised when LLM-based header mapping is required but unavailable or failed."""
+
 
 def _normalize(text: str) -> str:
     """
@@ -106,12 +109,14 @@ def map_headers_to_fields(
     synonyms: Optional[Dict[str, List[str]]] = None,
     guidelines: Optional[str] = None,
     examples: Optional[Dict[str, Any]] = None,
+    require_llm: bool = False,
 ) -> Dict[str, Optional[str]]:
     """
     Map sheet headers to canonical target fields using OpenAI.
     Falls back to heuristic fuzzy mapping if LLM is unavailable or malfunctions.
 
     Returns dict: { original_header: mapped_target_field | None }
+    If require_llm=True, raises LLMMappingError instead of falling back.
     """
     # Guard clauses
     if not headers:
@@ -142,8 +147,15 @@ def map_headers_to_fields(
                 return result
         except Exception as e:
             logger.warning(f"LLM mapping parse failed; using heuristic. Error: {e}")
+            if require_llm:
+                raise LLMMappingError("LLM mapping failed to return valid JSON.") from e
+    else:
+        if require_llm:
+            raise LLMMappingError("OpenAI service is not configured.")
 
     # Fallback heuristic
+    if require_llm:
+        raise LLMMappingError("LLM mapping required but unavailable; heuristic fallback not allowed.")
     return _heuristic_map_headers(headers, target_fields, synonyms=synonyms)
 
 

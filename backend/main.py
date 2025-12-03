@@ -15,6 +15,7 @@ from models import ProductionItem, ProductionItemsResponse, ProductionStatus
 import pandas as pd
 from io import BytesIO
 from services.llm import map_headers_to_fields
+from services.llm import LLMMappingError
 from pydantic import ValidationError
 
 # Load environment variables from .env if present
@@ -323,6 +324,7 @@ async def upload_file(file: UploadFile = File(...)):
             service=service,
             synonyms=synonyms,
             guidelines=guidelines,
+            require_llm=True,
         )
         # Post-process ambiguous mappings:
         # If schedule-like columns exist and 'Fabric' mapped to material 'fabric', remap to 'fabric_in'
@@ -455,6 +457,9 @@ async def upload_file(file: UploadFile = File(...)):
                 "mapped_headers": mapping,
             },
         )
+    except LLMMappingError as e:
+        logger.error(f"LLM required for mapping but unavailable/failing: {e}")
+        raise HTTPException(status_code=503, detail="LLM mapping unavailable. Please try again later.")
     except HTTPException:
         raise
     except Exception as e:
