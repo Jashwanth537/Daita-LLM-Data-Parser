@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 
 const FileUploader = ({ onUpload, status }) => {
   const fileInputRef = useRef(null);
@@ -56,6 +56,16 @@ const FileUploader = ({ onUpload, status }) => {
       fileInputRef.current.value = '';
     }
   };
+
+  // Clear selection automatically after a successful upload
+  useEffect(() => {
+    if (status === 'success') {
+      setSelectedFile(null);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  }, [status]);
 
   return (
     <div className="w-full">

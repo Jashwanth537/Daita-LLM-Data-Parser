@@ -17,6 +17,7 @@ from io import BytesIO
 from services.llm import map_headers_to_fields
 from services.llm import LLMMappingError
 from pydantic import ValidationError
+import re
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -67,6 +68,54 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+def _normalize_token(text: Any) -> str:
+    if text is None:
+        return ""
+    s = str(text).strip().lower()
+    s = re.sub(r"[_\-\./]+", " ", s)
+    s = re.sub(r"\\s+", " ", s)
+    return s
+
+def _header_tokens() -> List[str]:
+    return [
+        # identifiers
+        "order", "order #", "order no", "order number", "po", "po #", "io number", "io #",
+        "style", "style code", "style no", "style name",
+        # core fields
+        "fabric", "fabric spec", "color", "colour", "quantity", "qty", "total qty",
+        # schedule/milestones
+        "cut", "cutting", "feeding", "sewing", "vap", "printing", "embroidery",
+        "washing", "finishing", "qc", "inspection", "packing", "shipment", "shipping",
+        "ex factory", "ex-factory", "exfactory", "etd", "eta", "delivery", "handover date",
+        "plan date", "planned date", "planed date", "supplier", "reqd wt", "plan qty"
+    ]
+
+def _detect_header_row(content: bytes, max_scan_rows: int = 8) -> Optional[int]:
+    try:
+        probe = pd.read_excel(BytesIO(content), header=None, nrows=max_scan_rows)
+    except Exception:
+        return None
+    tokens = set(_header_tokens())
+    best_row = None
+    best_score = 0
+    for idx in range(min(max_scan_rows, len(probe))):
+        row = probe.iloc[idx].tolist()
+        norms = [_normalize_token(x) for x in row if str(x).strip() != ""]
+        # Score: count of cells that match or contain any known header token
+        score = 0
+        for cell in norms:
+            for t in tokens:
+                if t in cell:
+                    score += 1
+                    break
+        if score > best_score:
+            best_score = score
+            best_row = idx
+    # Require at least 3 matches to trust as header
+    if best_row is not None and best_score >= 3:
+        return best_row
+    return None
 
 # Date utilities
 def _parse_iso_date_str(value: Optional[str]) -> Optional[datetime]:
@@ -238,8 +287,12 @@ async def upload_file(file: UploadFile = File(...)):
         content_bytes = await file.read()
         if not content_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        # Read excel into DataFrame (try to auto-correct header row if needed)
-        df = pd.read_excel(BytesIO(content_bytes))
+        # Read excel into DataFrame with header auto-detection
+        hdr_idx = _detect_header_row(content_bytes)
+        if hdr_idx is None:
+            df = pd.read_excel(BytesIO(content_bytes))
+        else:
+            df = pd.read_excel(BytesIO(content_bytes), header=hdr_idx)
         if df.empty:
             raise HTTPException(status_code=400, detail="No rows found in the uploaded sheet.")
         # Drop fully empty columns/rows
@@ -318,6 +371,9 @@ async def upload_file(file: UploadFile = File(...)):
         )
 
         service = getattr(app.state, "openai_service", None)
+        # Dev/prod safety: require LLM to be configured for header mapping; fail fast with 503
+        if not (service and service.is_configured()):
+            raise LLMMappingError("OpenAI service not configured")
         mapping = map_headers_to_fields(
             headers=headers,
             target_fields=target_fields,
@@ -490,15 +546,12 @@ async def get_production_items(
 
     collection = db.get_collection("production_items")
 
-    # Total matching before pagination
-    total_count = await collection.count_documents(query)
-
-    # Fetch page of documents
-    cursor = collection.find(query).skip(skip).limit(limit)
-    docs = await cursor.to_list(length=limit)
-
+    # Stream all matching docs, but only count/paginate publishable ones
+    cursor = collection.find(query).sort("_id", 1)
     items: List[ProductionItem] = []
-    for doc in docs:
+    total_publishable = 0
+
+    async for doc in cursor:
         # Map Mongo _id to id string field
         mongo_id = doc.get("_id")
         if mongo_id is not None:
@@ -511,10 +564,14 @@ async def get_production_items(
         # Coerce to pydantic model (handles dates normalization)
         try:
             item = ProductionItem(**doc)
+            payload = item.model_dump(mode="python")
             # Filter out non-publishable before returning to dashboard
-            if not _is_publishable(item.model_dump(mode="python")):
+            if not _is_publishable(payload):
                 continue
-            items.append(item)
+            # Publishable: update total and page selection
+            total_publishable += 1
+            if total_publishable > skip and len(items) < limit:
+                items.append(item)
         except Exception:
             # Skip documents that fail validation rather than breaking the whole response
             logger.warning("Skipping document due to validation failure", extra={"id": doc.get("id")})
@@ -522,7 +579,7 @@ async def get_production_items(
 
     return ProductionItemsResponse(
         items=items,
-        total=total_count,
+        total=total_publishable,
         skip=skip,
         limit=limit,
     )
