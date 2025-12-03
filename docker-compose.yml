@@ -23,7 +23,8 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - ./backend/.env
+      - path: ./backend/.env
+        required: false
     environment:
       MONGODB_URL: mongodb://admin:pass1234@mongodb:27017/production?authSource=admin
       CORS_ORIGINS: http://localhost:3000

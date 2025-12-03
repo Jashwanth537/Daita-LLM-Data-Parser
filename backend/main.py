@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.requests import Request
 from dotenv import load_dotenv
 from openai_client import OpenAIService
+from models import ProductionItem, ProductionItemsResponse, ProductionStatus
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -158,7 +159,7 @@ async def upload_file(file: UploadFile = File(...)):
         }
     )
 
-@app.get("/api/production-items")
+@app.get("/api/production-items", response_model=ProductionItemsResponse)
 async def get_production_items(
     skip: int = 0,
     limit: int = 100,
@@ -203,36 +204,36 @@ async def get_production_items(
         }
     ]
 
-    return {
-        "items": sample_items,
-        "total": len(sample_items),
-        "skip": skip,
-        "limit": limit
-    }
+    return ProductionItemsResponse(
+        items=[ProductionItem(**i) for i in sample_items],
+        total=len(sample_items),
+        skip=skip,
+        limit=limit
+    )
 
-@app.get("/api/production-items/{item_id}")
+@app.get("/api/production-items/{item_id}", response_model=ProductionItem)
 async def get_production_item(item_id: str):
     """
     Get a specific production item by ID
     """
     # TODO: Implement database query logic
-    return {
-        "id": item_id,
-        "order_number": "PO-001",
-        "style": "STYLE-ABC",
-        "fabric": "100% Cotton",
-        "color": "Navy Blue",
-        "quantity": 1000,
-        "status": "in_production",
-        "dates": {
+    return ProductionItem(
+        id=item_id,
+        order_number="PO-001",
+        style="STYLE-ABC",
+        fabric="100% Cotton",
+        color="Navy Blue",
+        quantity=1000,
+        status="in_production",
+        dates={
             "fabric": "2024-01-15",
             "cutting": "2024-01-20",
             "sewing": "2024-01-25",
             "shipping": "2024-02-01"
         },
-        "created_at": datetime.utcnow().isoformat(),
-        "updated_at": datetime.utcnow().isoformat()
-    }
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow()
+    )
 
 @app.delete("/api/production-items/{item_id}")
 async def delete_production_item(item_id: str):
