@@ -147,40 +147,62 @@ def _norm_key(value: Optional[str]) -> Optional[str]:
     s = str(value).strip().lower()
     return s or None
 
-def _propagate_group_fields(records: List[Dict[str, Any]]) -> None:
+def _propagate_group_fields(records: List[Dict[str, Any]], fields: Optional[List[str]] = None) -> None:
     """
-    Propagate group-level fields (e.g., fabric) across variants of the same order/style.
-    - Key used: (style, order_number) normalized; if both missing, skip.
-    - For each group, take the first non-empty 'fabric' and fill missing ones.
+    Propagate group-level fields (e.g., style, fabric, supplier) across variants.
+    Grouping strategy (in order):
+    1) order_number only
+    2) style only
+    3) (style, order_number)
+    First non-empty value within a group is used as canonical.
     In-place modification of records.
     """
-    group_to_fabric: Dict[tuple, Optional[str]] = {}
-    # First pass: collect canonical fabric per group
+    fields = fields or ["fabric", "style", "supplier"]
+
+    def collectCanonical(key_func):
+        canons: Dict[Any, Optional[str]] = {}
+        for rec in records:
+            key = key_func(rec)
+            if key is None:
+                continue
+            for f in fields:
+                val = rec.get(f)
+                if isinstance(val, str):
+                    val = val.strip()
+                # initialize container
+                if key not in canons:
+                    canons[key] = {}
+                # type: ignore[assignment]
+                if f not in canons[key] or (not canons[key][f] and val):
+                    if val:
+                        canons[key][f] = val
+                    else:
+                        canons[key].setdefault(f, None)
+        return canons  # Dict[key, Dict[field, value]]
+
+    # Build canonical maps
+    order_canons = collectCanonical(lambda r: _norm_key(r.get("order_number")))
+    style_canons = collectCanonical(lambda r: _norm_key(r.get("style")))
+    both_canons = collectCanonical(lambda r: (_norm_key(r.get("style")), _norm_key(r.get("order_number"))) if (_norm_key(r.get("style")) is not None or _norm_key(r.get("order_number")) is not None) else None)
+
+    # Apply propagation
     for rec in records:
-        style = _norm_key(rec.get("style"))
-        order_no = _norm_key(rec.get("order_number"))
-        if style is None and order_no is None:
-            continue
-        key = (style, order_no)
-        fabric_val = rec.get("fabric")
-        if isinstance(fabric_val, str):
-            fabric_val = fabric_val.strip()
-        if key not in group_to_fabric or (not group_to_fabric[key] and fabric_val):
-            if fabric_val:
-                group_to_fabric[key] = fabric_val
-            else:
-                group_to_fabric.setdefault(key, None)
-    # Second pass: fill missing fabrics
-    for rec in records:
-        style = _norm_key(rec.get("style"))
-        order_no = _norm_key(rec.get("order_number"))
-        if style is None and order_no is None:
-            continue
-        key = (style, order_no)
-        if rec.get("fabric") in (None, "", "N/A", "n/a"):
-            canonical = group_to_fabric.get(key)
-            if canonical:
-                rec["fabric"] = canonical
+        order_key = _norm_key(rec.get("order_number"))
+        style_key = _norm_key(rec.get("style"))
+        both_key = (style_key, order_key) if (style_key is not None or order_key is not None) else None
+        for f in fields:
+            current = rec.get(f)
+            if current not in (None, "", "N/A", "n/a"):
+                continue
+            candidate = None
+            if order_key is not None and order_key in order_canons and f in order_canons[order_key]:
+                candidate = order_canons[order_key][f]
+            if candidate is None and style_key is not None and style_key in style_canons and f in style_canons[style_key]:
+                candidate = style_canons[style_key][f]
+            if candidate is None and both_key is not None and both_key in both_canons and f in both_canons[both_key]:
+                candidate = both_canons[both_key][f]
+            if candidate:
+                rec[f] = candidate
 
 # Compute lifecycle status from milestone dates
 def _compute_status_from_dates(dates: Dict[str, Optional[str]]) -> str:
@@ -358,6 +380,7 @@ async def upload_file(file: UploadFile = File(...)):
             "order_number",
             "style",
             "fabric",
+            "supplier",
             "color",
             "quantity",
             "status",
@@ -386,6 +409,7 @@ async def upload_file(file: UploadFile = File(...)):
             "order_number": ["po", "po number", "order no", "order id", "purchase order", "po#", "po no."],
             "style": ["style no", "style code", "style name", "style#", "model", "article"],
             "fabric": ["material", "fabrication", "fabric type"],
+            "supplier": ["supplier", "vendor"],
             "color": ["colour", "clr"],
             "quantity": ["qty", "order qty", "total qty", "quantity pcs", "pcs", "units", "qty pcs"],
             "status": ["state", "progress", "stage", "current status"],
@@ -549,8 +573,8 @@ async def upload_file(file: UploadFile = File(...)):
         if not records:
             raise HTTPException(status_code=400, detail="No valid rows found to insert.")
 
-        # Propagate fabric across variants grouped by (style, order_number)
-        _propagate_group_fields(records)
+        # Propagate style/fabric/supplier across variant groups
+        _propagate_group_fields(records, fields=["style", "fabric", "supplier"])
 
         # Persist to MongoDB
         if db is None:
