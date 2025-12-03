@@ -7,6 +7,13 @@ from datetime import datetime
 import os
 import logging
 from contextlib import asynccontextmanager
+from fastapi.exceptions import RequestValidationError
+from starlette.requests import Request
+from dotenv import load_dotenv
+from openai_client import OpenAIService
+
+# Load environment variables from .env if present
+load_dotenv()
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -28,6 +35,17 @@ async def lifespan(app: FastAPI):
         logger.info("Connected to MongoDB successfully")
     except Exception as e:
         logger.error(f"Failed to connect to MongoDB: {e}")
+
+    # Initialize OpenAI service and attach to app state
+    try:
+        app.state.openai_service = OpenAIService()
+        if app.state.openai_service.is_configured():
+            logger.info("OpenAI service configured")
+        else:
+            logger.warning("OpenAI service not configured (missing API key?)")
+    except Exception as e:
+        logger.error(f"Failed to initialize OpenAI service: {e}")
+        app.state.openai_service = None
 
     yield
 
@@ -54,6 +72,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Global exception handlers
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    logger.warning(f"Validation error at {request.url}: {exc.errors()}")
+    return JSONResponse(
+        status_code=422,
+        content={"detail": exc.errors()},
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception(f"Unhandled error at {request.url}: {exc}")
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+    )
+
 @app.get("/")
 async def root():
     """Root endpoint"""
@@ -62,6 +98,22 @@ async def root():
         "status": "running",
         "version": "1.0.0"
     }
+
+@app.get("/api/openai-test")
+async def openai_test(prompt: Optional[str] = None):
+    """
+    Test endpoint to verify OpenAI client configuration and get a simple response.
+    """
+    service = getattr(app.state, "openai_service", None)
+    configured = bool(service and service.is_configured())
+    if not configured:
+        return {"configured": False, "response": None}
+
+    test_prompt = prompt or "Say 'hello' in one short sentence."
+    result = service.simple_chat(test_prompt)
+    # Trim response for safety
+    trimmed = (result or "")[:500]
+    return {"configured": True, "response": trimmed}
 
 @app.get("/health")
 async def health_check():
