@@ -140,6 +140,48 @@ def _is_plausible_date_str(value: Optional[str]) -> bool:
     # Allow range roughly 2015..2035
     return datetime(2015, 1, 1) <= dt <= datetime(2035, 12, 31)
 
+# Group helpers for propagating fields within variants of same order/style
+def _norm_key(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    return s or None
+
+def _propagate_group_fields(records: List[Dict[str, Any]]) -> None:
+    """
+    Propagate group-level fields (e.g., fabric) across variants of the same order/style.
+    - Key used: (style, order_number) normalized; if both missing, skip.
+    - For each group, take the first non-empty 'fabric' and fill missing ones.
+    In-place modification of records.
+    """
+    group_to_fabric: Dict[tuple, Optional[str]] = {}
+    # First pass: collect canonical fabric per group
+    for rec in records:
+        style = _norm_key(rec.get("style"))
+        order_no = _norm_key(rec.get("order_number"))
+        if style is None and order_no is None:
+            continue
+        key = (style, order_no)
+        fabric_val = rec.get("fabric")
+        if isinstance(fabric_val, str):
+            fabric_val = fabric_val.strip()
+        if key not in group_to_fabric or (not group_to_fabric[key] and fabric_val):
+            if fabric_val:
+                group_to_fabric[key] = fabric_val
+            else:
+                group_to_fabric.setdefault(key, None)
+    # Second pass: fill missing fabrics
+    for rec in records:
+        style = _norm_key(rec.get("style"))
+        order_no = _norm_key(rec.get("order_number"))
+        if style is None and order_no is None:
+            continue
+        key = (style, order_no)
+        if rec.get("fabric") in (None, "", "N/A", "n/a"):
+            canonical = group_to_fabric.get(key)
+            if canonical:
+                rec["fabric"] = canonical
+
 # Compute lifecycle status from milestone dates
 def _compute_status_from_dates(dates: Dict[str, Optional[str]]) -> str:
     """
@@ -388,6 +430,15 @@ async def upload_file(file: UploadFile = File(...)):
         if schedule_like_present and "Fabric" in mapping and mapping.get("Fabric") == "fabric":
             mapping["Fabric"] = "fabric_in"
 
+        # Forward-fill identifiers commonly merged in sheets (style/fabric) to cover variant rows
+        try:
+            fabric_cols = [h for h, t in mapping.items() if t == "fabric" and h in df.columns]
+            for col in fabric_cols:
+                df[col] = df[col].ffill()
+        except Exception:
+            # Non-fatal; continue without ffill
+            pass
+
         # Normalize status values to enum where possible
         def normalize_status(value: Any) -> Optional[str]:
             if value is None:
@@ -497,6 +548,9 @@ async def upload_file(file: UploadFile = File(...)):
 
         if not records:
             raise HTTPException(status_code=400, detail="No valid rows found to insert.")
+
+        # Propagate fabric across variants grouped by (style, order_number)
+        _propagate_group_fields(records)
 
         # Persist to MongoDB
         if db is None:
@@ -653,6 +707,50 @@ async def sanitize_production_items():
             updated_docs += 1
             nulled_fields += len(set_payload)
     return {"updated_documents": updated_docs, "nulled_fields": nulled_fields}
+
+@app.post("/api/production-items/backfill-fabric")
+async def backfill_fabric():
+    """
+    DEV-ONLY: Backfill missing fabric values within groups (style, order_number).
+    Uses the first non-empty fabric within each group as canonical.
+    Returns number of documents updated.
+    """
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database not initialized.")
+    collection = db.get_collection("production_items")
+    cursor = collection.find({})
+    docs = await cursor.to_list(length=10000)
+    # Build group canonical fabric
+    group_to_fabric: Dict[tuple, Optional[str]] = {}
+    for d in docs:
+        style = _norm_key(d.get("style"))
+        order_no = _norm_key(d.get("order_number"))
+        if style is None and order_no is None:
+            continue
+        key = (style, order_no)
+        fab = d.get("fabric")
+        if isinstance(fab, str):
+            fab = fab.strip()
+        if key not in group_to_fabric or (not group_to_fabric[key] and fab):
+            if fab:
+                group_to_fabric[key] = fab
+            else:
+                group_to_fabric.setdefault(key, None)
+    # Update missing fabrics
+    updated = 0
+    for d in docs:
+        style = _norm_key(d.get("style"))
+        order_no = _norm_key(d.get("order_number"))
+        if style is None and order_no is None:
+            continue
+        key = (style, order_no)
+        current = d.get("fabric")
+        if current in (None, "", "N/A", "n/a"):
+            canonical = group_to_fabric.get(key)
+            if canonical:
+                await collection.update_one({"_id": d["_id"]}, {"$set": {"fabric": canonical}})
+                updated += 1
+    return {"updated": updated}
 
 @app.get("/api/production-items/{item_id}", response_model=ProductionItem)
 async def get_production_item(item_id: str):
