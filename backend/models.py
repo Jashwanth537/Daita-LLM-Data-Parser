@@ -4,7 +4,7 @@ from datetime import datetime, date
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 
 class ProductionStatus(str, Enum):
@@ -57,6 +57,40 @@ class ProductionItem(BaseModel):
     updated_at: Optional[datetime] = None
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    @field_validator("dates", mode="before")
+    @classmethod
+    def _coerce_dates_mapping(cls, value: Dict[str, Any]) -> Dict[str, Optional[date]]:
+        """
+        Allow incoming string/datetime values in the dates mapping and coerce to date.
+        Non-parseable values become None.
+        """
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            return value
+        coerced: Dict[str, Optional[date]] = {}
+        for key, raw in value.items():
+            if raw is None or raw == "":
+                coerced[key] = None
+                continue
+            if isinstance(raw, date) and not isinstance(raw, datetime):
+                coerced[key] = raw
+                continue
+            if isinstance(raw, datetime):
+                coerced[key] = raw.date()
+                continue
+            if isinstance(raw, str):
+                # Handle ISO formats like YYYY-MM-DD or with time (YYYY-MM-DDTHH:MM:SS)
+                try:
+                    iso = raw.split("T")[0]
+                    coerced[key] = date.fromisoformat(iso)
+                except Exception:
+                    coerced[key] = None
+                continue
+            # Fallback
+            coerced[key] = None
+        return coerced
 
 
 class ProductionItemsResponse(BaseModel):
