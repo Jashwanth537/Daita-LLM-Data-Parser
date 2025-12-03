@@ -312,6 +312,25 @@ async def upload_file(file: UploadFile = File(...)):
                 item = ProductionItem(**doc)
                 # Convert back to plain dict suitable for Mongo
                 as_dict = item.model_dump(mode="python")
+                # Ensure Mongo-safe types:
+                # - Convert date objects in dates mapping to ISO strings
+                # - Convert enum status to its value
+                if isinstance(as_dict.get("dates"), dict):
+                    safe_dates: Dict[str, Any] = {}
+                    for k, v in as_dict["dates"].items():
+                        if isinstance(v, datetime):
+                            safe_dates[k] = v.date().isoformat()
+                        elif hasattr(v, "isoformat"):
+                            try:
+                                safe_dates[k] = v.isoformat()
+                            except Exception:
+                                safe_dates[k] = None
+                        else:
+                            safe_dates[k] = v
+                    as_dict["dates"] = safe_dates
+                st = as_dict.get("status")
+                if st is not None and hasattr(st, "value"):
+                    as_dict["status"] = st.value
             except ValidationError:
                 # If validation fails, still attempt to store minimal doc
                 as_dict = doc
@@ -351,46 +370,44 @@ async def get_production_items(
     """
     Get production line items with optional filtering
     """
-    # TODO: Implement database query logic
-    # For now, return sample data
-    sample_items = [
-        {
-            "id": "1",
-            "order_number": "PO-001",
-            "style": "STYLE-ABC",
-            "fabric": "100% Cotton",
-            "color": "Navy Blue",
-            "quantity": 1000,
-            "status": "in_production",
-            "dates": {
-                "fabric": "2024-01-15",
-                "cutting": "2024-01-20",
-                "sewing": "2024-01-25",
-                "shipping": "2024-02-01"
-            }
-        },
-        {
-            "id": "2",
-            "order_number": "PO-002",
-            "style": "STYLE-XYZ",
-            "fabric": "Polyester Blend",
-            "color": "Red",
-            "quantity": 500,
-            "status": "pending",
-            "dates": {
-                "fabric": "2024-01-18",
-                "cutting": "2024-01-23",
-                "sewing": "2024-01-28",
-                "shipping": "2024-02-05"
-            }
-        }
-    ]
+    if db is None:
+        raise HTTPException(status_code=500, detail="Database not initialized.")
+
+    query: Dict[str, Any] = {}
+    if style:
+        query["style"] = style
+    if status:
+        query["status"] = status
+
+    collection = db.get_collection("production_items")
+
+    # Total matching before pagination
+    total_count = await collection.count_documents(query)
+
+    # Fetch page of documents
+    cursor = collection.find(query).skip(skip).limit(limit)
+    docs = await cursor.to_list(length=limit)
+
+    items: List[ProductionItem] = []
+    for doc in docs:
+        # Map Mongo _id to id string field
+        mongo_id = doc.get("_id")
+        if mongo_id is not None:
+            doc["id"] = str(mongo_id)
+            del doc["_id"]
+        # Coerce to pydantic model (handles dates normalization)
+        try:
+            items.append(ProductionItem(**doc))
+        except Exception:
+            # Skip documents that fail validation rather than breaking the whole response
+            logger.warning("Skipping document due to validation failure", extra={"id": doc.get("id")})
+            continue
 
     return ProductionItemsResponse(
-        items=[ProductionItem(**i) for i in sample_items],
-        total=len(sample_items),
+        items=items,
+        total=total_count,
         skip=skip,
-        limit=limit
+        limit=limit,
     )
 
 @app.get("/api/production-items/{item_id}", response_model=ProductionItem)
