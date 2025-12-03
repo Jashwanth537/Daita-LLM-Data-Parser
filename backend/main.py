@@ -12,6 +12,10 @@ from starlette.requests import Request
 from dotenv import load_dotenv
 from openai_client import OpenAIService
 from models import ProductionItem, ProductionItemsResponse, ProductionStatus
+import pandas as pd
+from io import BytesIO
+from services.llm import map_headers_to_fields
+from pydantic import ValidationError
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -154,17 +158,188 @@ async def upload_file(file: UploadFile = File(...)):
             detail="Invalid file type. Please upload an Excel file (.xlsx or .xls)"
         )
 
-    # TODO: Implement file parsing logic
-    # For now, return a placeholder response
-    return JSONResponse(
-        status_code=200,
-        content={
-            "message": "File received successfully",
-            "filename": file.filename,
-            "size": file.size,
-            "status": "pending_processing"
+    try:
+        content_bytes = await file.read()
+        if not content_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        # Read excel into DataFrame
+        df = pd.read_excel(BytesIO(content_bytes))
+        if df.empty:
+            raise HTTPException(status_code=400, detail="No rows found in the uploaded sheet.")
+        # Drop fully empty columns/rows
+        df = df.dropna(axis=0, how="all").dropna(axis=1, how="all")
+        if df.empty:
+            raise HTTPException(status_code=400, detail="No usable data after cleaning the sheet.")
+        headers: List[str] = [str(c) if c is not None else "" for c in list(df.columns)]
+
+        # Canonical fields we care about
+        core_fields: List[str] = [
+            "order_number",
+            "style",
+            "fabric",
+            "color",
+            "quantity",
+            "status",
+        ]
+        date_fields: List[str] = [
+            "fabric_in",
+            "cutting",
+            "sewing",
+            "washing",
+            "printing",
+            "embroidery",
+            "finishing",
+            "qc",
+            "packing",
+            "shipment",
+            "shipping",
+            "ex_factory",
+            "etd",
+            "eta",
+            "delivery",
+        ]
+        target_fields: List[str] = core_fields + date_fields
+
+        # Helpful synonyms for heuristic fallback
+        synonyms: Dict[str, List[str]] = {
+            "order_number": ["po", "po number", "order no", "order id", "purchase order", "po#", "po no."],
+            "style": ["style no", "style code", "style name", "style#", "model", "article"],
+            "fabric": ["material", "fabrication", "fabric type"],
+            "color": ["colour", "clr"],
+            "quantity": ["qty", "order qty", "total qty", "quantity pcs", "pcs", "units", "qty pcs"],
+            "status": ["state", "progress", "stage", "current status"],
+            "fabric_in": ["fabric in", "fabric arrival", "fabric eta", "fabric date"],
+            "cutting": ["cut", "cut date", "cutting date"],
+            "sewing": ["sew", "stitching", "sewing date"],
+            "washing": ["wash", "washing date"],
+            "printing": ["print", "printing date"],
+            "embroidery": ["embro", "embroidery date"],
+            "finishing": ["finish", "finishing date"],
+            "qc": ["quality control", "inspection", "inspection date", "qc date"],
+            "packing": ["pack", "packing date"],
+            "shipment": ["shipment date", "shipment", "dispatch"],
+            "shipping": ["ship", "ship date", "shipping date"],
+            "ex_factory": ["ex factory", "ex-factory", "exfactory"],
+            "etd": ["etd", "departure"],
+            "eta": ["eta", "arrival"],
+            "delivery": ["delivery date", "deliver", "delivered"],
         }
-    )
+
+        guidelines = (
+            "Map spreadsheet headers to canonical fields. "
+            "For milestone columns, map to the closest stage name (e.g., 'cutting', 'sewing', 'shipping'). "
+            "Return strict JSON only."
+        )
+
+        service = getattr(app.state, "openai_service", None)
+        mapping = map_headers_to_fields(
+            headers=headers,
+            target_fields=target_fields,
+            service=service,
+            synonyms=synonyms,
+            guidelines=guidelines,
+        )
+
+        # Normalize status values to enum where possible
+        def normalize_status(value: Any) -> Optional[str]:
+            if value is None:
+                return None
+            text = str(value).strip().lower()
+            if not text:
+                return None
+            if text in {"draft"}:
+                return "draft"
+            if text in {"pending", "on hold", "awaiting", "queued"}:
+                return "pending"
+            if text in {"in production", "in_production", "wip", "processing", "production"}:
+                return "in_production"
+            if text in {"completed", "done", "finished"}:
+                return "completed"
+            if text in {"cancelled", "canceled"}:
+                return "cancelled"
+            return None
+
+        # Build documents
+        records: List[Dict[str, Any]] = []
+        for _, row in df.iterrows():
+            doc: Dict[str, Any] = {
+                "metadata": {},
+                "variants": [],
+                "dates": {},
+                "created_at": datetime.utcnow(),
+                "updated_at": datetime.utcnow(),
+            }
+            # Assign mapped fields
+            for original_header, target in mapping.items():
+                if not target:
+                    continue
+                value = row.get(original_header, None)
+                if pd.isna(value):
+                    value = None
+                if target in core_fields:
+                    if target == "quantity":
+                        try:
+                            if value is None or value == "":
+                                doc["quantity"] = None
+                            else:
+                                # pandas might deliver float for numeric cells
+                                doc["quantity"] = int(float(value))
+                        except Exception:
+                            doc["quantity"] = None
+                    elif target == "status":
+                        doc["status"] = normalize_status(value)
+                    else:
+                        doc[target] = None if value is None else str(value).strip()
+                elif target in date_fields:
+                    # Parse to ISO date string (YYYY-MM-DD) or None
+                    parsed_date: Optional[str] = None
+                    if value is not None and str(value).strip():
+                        try:
+                            ts = pd.to_datetime(value, errors="coerce")
+                            if pd.isna(ts):
+                                parsed_date = None
+                            else:
+                                parsed_date = ts.date().isoformat()
+                        except Exception:
+                            parsed_date = None
+                    doc.setdefault("dates", {})[target] = parsed_date
+                else:
+                    # Anything unmapped falls under metadata
+                    doc["metadata"][target] = value
+
+            # Coerce to ProductionItem for validation where possible
+            try:
+                item = ProductionItem(**doc)
+                # Convert back to plain dict suitable for Mongo
+                as_dict = item.model_dump(mode="python")
+            except ValidationError:
+                # If validation fails, still attempt to store minimal doc
+                as_dict = doc
+            records.append(as_dict)
+
+        if not records:
+            raise HTTPException(status_code=400, detail="No valid rows found to insert.")
+
+        # Persist to MongoDB
+        if db is None:
+            raise HTTPException(status_code=500, detail="Database not initialized.")
+        collection = db.get_collection("production_items")
+        result = await collection.insert_many(records)
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "message": "File processed successfully",
+                "filename": file.filename,
+                "inserted_count": len(result.inserted_ids),
+                "mapped_headers": mapping,
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception(f"Failed to process upload: {e}")
+        raise HTTPException(status_code=500, detail="Failed to process uploaded file.")
 
 @app.get("/api/production-items", response_model=ProductionItemsResponse)
 async def get_production_items(
