@@ -90,6 +90,32 @@ def _is_plausible_date_str(value: Optional[str]) -> bool:
     # Allow range roughly 2015..2035
     return datetime(2015, 1, 1) <= dt <= datetime(2035, 12, 31)
 
+# Compute lifecycle status from milestone dates
+def _compute_status_from_dates(dates: Dict[str, Optional[str]]) -> str:
+    """
+    Rules:
+    - If shipping/shipment/ex_factory date is present and in the past or today => completed
+    - Else if any plausible milestone date exists => in_production
+    - Else => pending
+    """
+    if not isinstance(dates, dict) or not dates:
+        return "pending"
+    today = datetime.utcnow().date()
+
+    # Completed if any ship-like milestone is <= today
+    for key in ("shipping", "shipment", "ex_factory"):
+        v = dates.get(key)
+        dt = _parse_iso_date_str(v)
+        if dt and dt.date() <= today:
+            return "completed"
+
+    # Any plausible milestone present => in_production
+    any_plausible = any(_is_plausible_date_str(v) for v in dates.values())
+    if any_plausible:
+        return "in_production"
+
+    return "pending"
+
 # Helper to determine if a document is publishable (good enough to show on dashboard)
 # ToDO:  API flag data-quality views instead of hard-filtering.
 def _is_publishable(doc: Dict[str, Any]) -> bool:
@@ -379,6 +405,9 @@ async def upload_file(file: UploadFile = File(...)):
             ):
                 continue
 
+            # Compute status from dates
+            doc["status"] = _compute_status_from_dates(doc.get("dates", {}))
+
             # Coerce to ProductionItem for validation where possible
             try:
                 item = ProductionItem(**doc)
@@ -470,6 +499,10 @@ async def get_production_items(
         if mongo_id is not None:
             doc["id"] = str(mongo_id)
             del doc["_id"]
+        # Ensure status is computed from dates if missing/invalid
+        st = doc.get("status")
+        if st not in {"draft", "pending", "in_production", "completed", "cancelled"}:
+            doc["status"] = _compute_status_from_dates(doc.get("dates", {}))
         # Coerce to pydantic model (handles dates normalization)
         try:
             item = ProductionItem(**doc)
